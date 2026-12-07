@@ -32,6 +32,12 @@ pub const MAX_IMAGE_LEN: usize = 32 * 1024 * 1024 - 1024;
 /// The single image MIME type styx moves over the wire.
 pub const IMAGE_MIME: &str = "image/png";
 
+/// MIME type for text written to the Wayland clipboard. Without an explicit
+/// type, wl-copy infers one from the content, so text that looks like a file
+/// format (email headers become message/rfc822) is published without any
+/// text/plain offer and cannot be pasted into ordinary text fields.
+pub const TEXT_MIME: &str = "text/plain;charset=utf-8";
+
 static WL_PASTE: &str = "wl-paste";
 static WL_COPY: &str = "wl-copy";
 
@@ -130,6 +136,7 @@ pub async fn read_clipboard() -> Option<String> {
 
 pub async fn write_clipboard(text: &str) {
     let child = Command::new(WL_COPY)
+        .args(["--type", TEXT_MIME])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -256,7 +263,7 @@ pub fn write_clipboard_html(html: &str, plain: &str) {
     if body.is_empty() {
         return;
     }
-    write_blocking(&[], body.as_bytes());
+    write_blocking(&["--type", TEXT_MIME], body.as_bytes());
 }
 
 /// Change indicator for the proactive clipboard poll.

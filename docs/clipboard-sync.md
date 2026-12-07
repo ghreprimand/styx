@@ -83,6 +83,8 @@ The net effect: text from lazy-provider apps always makes it to Linux on the nex
 
 `wl-paste` and `wl-copy` (from the `wl-clipboard` package) are the read and write paths. Both are invoked via `tokio::process::Command` with a 1-second timeout; if either fails or times out, the send is skipped with a log warning rather than blocking the event loop.
 
+Text is written with an explicit `wl-copy --type text/plain;charset=utf-8`. Without a type, `wl-copy` infers one from the content, and text that resembles a file format is published under that format alone. Copied email source, for example, is detected as `message/rfc822` and offers no `text/plain`, so it cannot be pasted into ordinary text fields.
+
 `wl-paste --list-types` is used to probe for `image/png` before attempting an image read. If the list-types call fails, the sender falls back to text.
 
 Neither `wl-paste` nor `wl-copy` requires surface focus, so they work from the sender's detached Wayland context.
