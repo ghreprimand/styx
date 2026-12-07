@@ -2,6 +2,16 @@
 
 All notable changes to styx are documented here. Versions follow semantic versioning: the major version tracks wire-protocol compatibility, the minor version tracks feature additions, the patch version tracks bug fixes and non-breaking tweaks.
 
+## 0.5.10 — 2026-12-07
+
+### Fixed
+
+- **Text from the Mac that could not be pasted on Linux.** The sender wrote received text with `wl-copy` and no MIME type, so `wl-copy` inferred one from the content. Text that resembles a file format was published under that format alone. Copied email source, for example, became `message/rfc822` with no `text/plain` offer, and Linux apps could not paste it. Text is now always written as `text/plain;charset=utf-8`.
+
+### Compatibility
+
+- No wire-protocol changes. Compatible with 0.5.9 peers. Only the Linux sender changed; the macOS receiver is unchanged apart from its version number.
+
 ## 0.5.9 — 2026-10-08
 
 ### Fixed
