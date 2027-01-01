@@ -447,8 +447,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "received clipboard html from receiver ({} html bytes, {} plain bytes); writing plain",
                                 html.len(), plain.len(),
                             );
-                            last_clip_hash = clipboard::hash_html(&html, &plain);
+                            // Record the hash of what actually lands on the
+                            // Wayland clipboard, not of the payload that
+                            // arrived. Only the plain fallback is written (the
+                            // HTML half is discarded), so hashing the HTML
+                            // payload would make the next crossover read back
+                            // plain text, see a different hash, and send that
+                            // degraded text back to the Mac -- replacing the
+                            // rich clipboard there with plain text.
                             let to_write = if plain.is_empty() { strip_html_tags(&html) } else { plain };
+                            last_clip_hash = clipboard::hash_text(&to_write);
                             clipboard::write_clipboard(&to_write).await;
                         }
                         Ok(_) => {}

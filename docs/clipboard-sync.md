@@ -31,6 +31,8 @@ When `changeCount` advances, the receiver reads the pasteboard (`NSPasteboardTyp
 
 Because sync is continuous, the Linux clipboard is usually already populated by the time the user crosses back. Worst-case latency between `Cmd+C` on the Mac and `Ctrl+V` being ready on Linux is one poll interval (~100 ms) plus TCP round-trip plus `wl-copy` spawn — typically under 150 ms on a LAN.
 
+The poller publishes into a single-slot latest-value mailbox rather than a queue. If the user copies again before the previous event has been sent, the newer content replaces the older undelivered event. If no sender is connected when the user copies on the Mac, the latest copy stays in the mailbox and is sent as soon as the sender reconnects.
+
 ## Wire Protocol
 
 Three event types carry clipboard content:
@@ -56,7 +58,11 @@ Protocol compatibility:
 
 ## Deduplication
 
-Each side keeps a single `u64` hash of the last clipboard content it sent or received. On every read-before-send, the current hash is compared against `last_clip_hash`; if they match, the send is skipped. On every received clipboard event, `last_clip_hash` is updated to the new content's hash *before* writing to the local clipboard, so the subsequent local bump does not get interpreted as fresh user input and re-sent.
+Each side keeps a single `u64` hash of the last clipboard content it sent or received (`last_clip_hash`). On every read-before-send, the current hash is compared against it; if they match, the send is skipped. On every received clipboard event, `last_clip_hash` is updated to the new content's hash *before* writing to the local clipboard, so the subsequent local bump does not get interpreted as fresh user input and re-sent.
+
+The receiver also keeps a small set of `self_written_hashes` for representations it wrote locally from an inbound event that the pasteboard poller can read back as if they were new local copies — currently the plain-text fallback that accompanies an inbound `ClipboardHtml`. A poll event whose hash matches an entry is suppressed once and the entry is removed, so a later genuine copy of that same content by the user is still forwarded. The set is cleared whenever new inbound clipboard content arrives or genuinely new local content is forwarded.
+
+The receiver's per-type `LAST_PNG_HASH` and `LAST_HTML_HASH` guards are cleared when the pasteboard contains no image or HTML representation, respectively. That way re-copying the same image or rich content after copying something else is read as new content instead of being skipped as "unchanged".
 
 The hash is computed with Rust's `DefaultHasher` over a leading kind byte plus the payload:
 
@@ -110,22 +116,32 @@ Text-only reads and writes use `pbpaste` and `pbcopy` subprocesses — same patt
 
 ## Echo Prevention
 
-Echoing (a PNG we wrote to one machine coming back from the other as "new" content and being re-synced) is prevented by the `last_clip_hash` state plus a local `LAST_PNG_HASH` atomic on the mac side.
+Echoing is clipboard content we wrote locally coming back from the pasteboard poller or the peer as if it were new user input. It is prevented by `last_clip_hash`, the receiver's `self_written_hashes`, the per-type `LAST_PNG_HASH` / `LAST_HTML_HASH` guards, and the latest-value mailbox.
 
-Sequence when the sender writes an image to the mac:
+Sequence when the sender writes an image or plain text to the Mac:
 
-1. Sender reads Wayland clipboard on crossover, sends `ClipboardImage { format, data }`.
-2. Receiver updates `last_clip_hash` to `hash_image(format, data)`.
-3. Receiver writes to `NSPasteboard`, which also updates `LAST_PNG_HASH` to `hash_bytes(data)`.
+1. Sender reads the Wayland clipboard on crossover and sends `ClipboardImage { format, data }` or `ClipboardData { text }`.
+2. Receiver updates `last_clip_hash` to the content's hash before writing.
+3. Receiver writes to `NSPasteboard` (writing an image also updates `LAST_PNG_HASH` to `hash_bytes(data)`).
 4. The write bumps `changeCount`. The poll task notices.
-5. Poll task reads the pasteboard. `read_clipboard_image` sees the current bytes hash to `LAST_PNG_HASH` and returns `None`. The text fallback also sees the same content (the PNG was written, no text was added) and returns `None`. No event is sent.
+5. For an image, `read_clipboard_image` sees the same PNG bytes hash to `LAST_PNG_HASH` and returns `None`; no other type is present, so no event is published. For text, `pbpaste` reads the same text, whose hash equals `last_clip_hash`, so it is not forwarded.
 
-Sequence when the user overwrites with fresh content on the mac:
+Sequence when the sender writes rich text (`ClipboardHtml`) to the Mac:
 
-1. User copies new text in a mac app.
-2. `changeCount` bumps. Poll reads.
-3. `read_clipboard_image` returns `None` because the PNG (if any stale one remains) matches `LAST_PNG_HASH`.
-4. `pbpaste` returns the new text. Hash differs from `last_clip_hash`. Event sent.
+1. Sender sends `ClipboardHtml { html, plain }`.
+2. Receiver sets `last_clip_hash = hash_html(html, plain)`, inserts `hash_text(plain)` into `self_written_hashes`, then writes both representations to `NSPasteboard` and stamps `LAST_HTML_HASH`.
+3. `changeCount` bumps. The poll task sees no image, and `read_clipboard_html` returns `None` because the HTML+plain hash matches `LAST_HTML_HASH`, so it falls through to `pbpaste`, which returns the plain fallback as `ClipboardData`.
+4. That event's hash differs from `last_clip_hash` (an HTML hash) but matches the entry in `self_written_hashes`, so the receiver drops this one echo and removes the entry. The sender is never sent plain text back, so the Linux rich clipboard is not overwritten.
+
+The reverse direction is handled on the sender: `wl-copy` accepts only one MIME type, so when the sender receives `ClipboardHtml` it writes only the plain fallback and records `hash_text(written_plain)` as `last_clip_hash`. On the next crossover it reads back the same plain text, the hash matches, and it does not send degraded text back to replace the Mac's rich clipboard.
+
+Sequence when the user copies fresh content on the Mac:
+
+1. User copies new content in a Mac app. `changeCount` bumps and the poll task reads it.
+2. `read_clipboard_image` / `read_clipboard_html` return the new representation (their remembered hashes are cleared when that type is absent from the pasteboard), or `pbpaste` supplies plain text.
+3. The event's hash differs from `last_clip_hash` and any `self_written_hashes` entry, so it is published to the mailbox as the latest value (replacing any older undelivered event) and forwarded to the sender.
+
+A copy made on the Mac while no sender is connected stays in the mailbox; when the sender reconnects, the latest copy is sent. Older undelivered copies are replaced, not queued.
 
 ## Files
 
@@ -136,7 +152,7 @@ Sequence when the user overwrites with fresh content on the mac:
 | `styx-sender/src/main.rs` | Edge-trigger clipboard send on `CaptureBegin`, inbound `ClipboardData`/`ClipboardImage` write |
 | `styx-receiver/src/clipboard.rs` | macOS text read/write via `pbpaste`/`pbcopy`, hash helpers |
 | `styx-receiver/src/clipboard_image.rs` | macOS image read/write via `NSPasteboard`, `changeCount` reader, `LAST_PNG_HASH` echo guard |
-| `styx-receiver/src/main.rs` | Proactive `proactive_clipboard_poll` task, inbound `ClipboardData`/`ClipboardImage` write |
+| `styx-receiver/src/main.rs` | Proactive `proactive_clipboard_poll` task, latest-value clipboard mailbox, echo suppression, inbound clipboard writes |
 
 ## Mac-to-Linux HTML asymmetry
 
