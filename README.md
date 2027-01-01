@@ -381,16 +381,16 @@ Every frame on the wire is `[u32 BE length][payload]`. The first byte of each pa
 
 | Tag | Event | Payload |
 |-----|-------|---------|
-| `0x01` | `CaptureBegin` | `f64` from_bottom, `f64` source_height |
-| `0x02` | `CaptureEnd` | none |
-| `0x03` | `MouseMotion` | `f64` dx, `f64` dy |
-| `0x04` | `MouseButton` | `u32` button, `u8` state |
-| `0x05` | `MouseScroll` | `u8` axis, `f64` value |
-| `0x06` | `KeyPress` | `u32` code |
-| `0x07` | `KeyRelease` | `u32` code |
-| `0x08` | `Heartbeat` | none |
-| `0x09` | `HeartbeatAck` | none |
-| `0x0A` | `ReturnToSender` | `f64` from_bottom, `f64` source_height |
+| `0x01` | `MouseMotion` | `f64` dx, `f64` dy |
+| `0x02` | `MouseButton` | `u32` button, `u8` state |
+| `0x03` | `MouseScroll` | `u8` axis, `f64` value |
+| `0x10` | `KeyPress` | `u32` code |
+| `0x11` | `KeyRelease` | `u32` code |
+| `0x20` | `CaptureBegin` | `f64` from_bottom, `f64` source_height |
+| `0x21` | `CaptureEnd` | none |
+| `0x22` | `ReturnToSender` | `f64` from_bottom, `f64` source_height |
+| `0x30` | `Heartbeat` | none |
+| `0x31` | `HeartbeatAck` | none |
 | `0x40` | `ClipboardData` | `u32` len, UTF-8 bytes |
 | `0x41` | `ClipboardImage` | `u16` format_len, format UTF-8, `u32` data_len, image bytes |
 | `0x42` | `ClipboardHtml` | `u32` html_len, html UTF-8, `u32` plain_len, plain UTF-8 |

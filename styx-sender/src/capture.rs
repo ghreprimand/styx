@@ -150,7 +150,7 @@ struct State {
     pending_events: VecDeque<CaptureEvent>,
     output_info: Vec<(WlOutput, OutputInfo)>,
     monitors: Vec<String>,
-    scroll_discrete_pending: bool,
+    scroll: ScrollAccum,
     edge: Edge,
     max_from_bottom: Option<f64>,
     // When Some(deadline) and now < deadline, the Enter handler refuses
@@ -230,7 +230,7 @@ impl Capture {
             pending_events: VecDeque::new(),
             output_info: vec![],
             monitors: monitors.to_vec(),
-            scroll_discrete_pending: false,
+            scroll: ScrollAccum::default(),
             edge,
             max_from_bottom: None,
             grab_suppressed_until: None,
@@ -407,6 +407,7 @@ impl State {
             inhibitor.destroy();
         }
 
+        self.scroll.clear();
         self.focused = false;
     }
 
@@ -701,26 +702,31 @@ impl Dispatch<WlPointer, ()> for State {
                 }
             }
             wl_pointer::Event::Axis { time: _, axis, value } => {
-                if state.focused && !state.scroll_discrete_pending {
-                    state.pending_events.push_back(CaptureEvent::Input(
-                        Event::MouseScroll {
-                            axis: u32::from(axis) as u8,
-                            value,
-                        },
-                    ));
-                } else {
-                    state.scroll_discrete_pending = false;
+                if state.focused {
+                    state.scroll.axis(u32::from(axis), value);
                 }
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => {
                 if state.focused {
-                    state.scroll_discrete_pending = true;
-                    state.pending_events.push_back(CaptureEvent::Input(
-                        Event::MouseScroll {
-                            axis: u32::from(axis) as u8,
-                            value: value120 as f64,
-                        },
-                    ));
+                    state.scroll.value120(u32::from(axis), value120);
+                }
+            }
+            // Scroll events are emitted from `frame` once all events for
+            // one pointer frame are known. The protocol does not guarantee
+            // whether `axis` or `axis_value120` arrives first (Hyprland
+            // sends `axis` first), so deciding inside either handler either
+            // duplicates or drops a scroll. Prefer axis_value120 when a
+            // frame has both, and fall back to the continuous `axis` value
+            // for touchpads/older compositors.
+            wl_pointer::Event::Frame => {
+                if state.focused {
+                    for (axis, value) in state.scroll.finish() {
+                        state.pending_events.push_back(CaptureEvent::Input(
+                            Event::MouseScroll { axis: axis as u8, value },
+                        ));
+                    }
+                } else {
+                    state.scroll.clear();
                 }
             }
             _ => {}
@@ -935,3 +941,102 @@ delegate_noop!(State: ignore ZwpLockedPointerV1);
 delegate_noop!(State: ignore ZwpRelativePointerManagerV1);
 delegate_noop!(State: ignore ZwpKeyboardShortcutsInhibitManagerV1);
 delegate_noop!(State: ignore ZwpKeyboardShortcutsInhibitorV1);
+
+/// Collects scroll deltas for one wl_pointer frame.
+///
+/// A frame may contain continuous `axis` events, discrete
+/// `axis_value120` events, or both (in either order). We keep the latest
+/// value for each axis per kind and emit one `MouseScroll` per axis when the
+/// frame ends, preferring the higher-resolution value120 when present.
+#[derive(Default)]
+struct ScrollAccum {
+    continuous: [Option<f64>; 2],
+    value120: [Option<i32>; 2],
+}
+
+impl ScrollAccum {
+    fn axis(&mut self, axis: u32, value: f64) {
+        if let Some(slot) = self.continuous.get_mut(axis as usize) {
+            *slot = Some(value);
+        }
+    }
+
+    fn value120(&mut self, axis: u32, value120: i32) {
+        if let Some(slot) = self.value120.get_mut(axis as usize) {
+            *slot = Some(value120);
+        }
+    }
+
+    fn finish(&mut self) -> Vec<(u32, f64)> {
+        let mut out = Vec::new();
+        for idx in 0..2 {
+            let discrete = self.value120[idx].take();
+            let continuous = self.continuous[idx].take();
+            if let Some(value) = discrete.map(|v| v as f64).or(continuous) {
+                out.push((idx as u32, value));
+            }
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.continuous = [None, None];
+        self.value120 = [None, None];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScrollAccum;
+
+    // Hyprland sends `axis` then `axis_value120` in the same frame. The
+    // frame must emit exactly the value120 event, not both.
+    #[test]
+    fn axis_then_value120_emits_only_value120() {
+        let mut s = ScrollAccum::default();
+        s.axis(0, 15.0);
+        s.value120(0, 120);
+        assert_eq!(s.finish(), vec![(0, 120.0)]);
+        assert!(s.finish().is_empty());
+    }
+
+    #[test]
+    fn value120_before_axis_also_emits_only_value120() {
+        let mut s = ScrollAccum::default();
+        s.value120(0, -60);
+        s.axis(0, -7.5);
+        assert_eq!(s.finish(), vec![(0, -60.0)]);
+    }
+
+    #[test]
+    fn continuous_axis_without_value120_is_used() {
+        let mut s = ScrollAccum::default();
+        s.axis(0, 12.5);
+        assert_eq!(s.finish(), vec![(0, 12.5)]);
+    }
+
+    #[test]
+    fn both_axes_are_emitted_independently() {
+        let mut s = ScrollAccum::default();
+        s.axis(1, 4.0);
+        s.value120(0, 120);
+        s.axis(0, 15.0);
+        assert_eq!(s.finish(), vec![(0, 120.0), (1, 4.0)]);
+    }
+
+    #[test]
+    fn a_frame_without_scroll_emits_nothing_and_does_not_leak() {
+        let mut s = ScrollAccum::default();
+        s.value120(0, 120);
+        assert_eq!(s.finish(), vec![(0, 120.0)]);
+        assert!(s.finish().is_empty());
+    }
+
+    #[test]
+    fn clear_discards_unfinished_scroll() {
+        let mut s = ScrollAccum::default();
+        s.value120(0, 120);
+        s.clear();
+        assert!(s.finish().is_empty());
+    }
+}

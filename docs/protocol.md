@@ -46,7 +46,7 @@ The maximum frame payload is `32 MiB` (`MAX_FRAME_PAYLOAD` in `styx-proto/src/wi
 
 `MouseButton.button` is a Linux `BTN_*` constant (`BTN_LEFT = 0x110`, `BTN_RIGHT = 0x111`, `BTN_MIDDLE = 0x112`, and so on). `state` is `1` for press, `0` for release.
 
-`MouseScroll.axis` is `0` for vertical, `1` for horizontal. `value` follows the evdev convention: positive values scroll up or right.
+`MouseScroll.axis` is `0` for vertical, `1` for horizontal. `value` is the raw Wayland scroll amount: the discrete `axis_value120` value when the compositor provides one (120 per wheel detent), otherwise the continuous `axis` value. The macOS receiver treats it as pixel scroll and negates vertical values; the Linux receiver treats 120 as one detent.
 
 ### Key events
 
