@@ -309,9 +309,17 @@ impl KeyboardSet {
     }
 }
 
-/// Every keyboard in /dev/input/by-id/. Secondary USB interfaces (`-if0N-`)
-/// are skipped: they are typically the keyboard half of a gaming mouse or
-/// a receiver's extra HID endpoint rather than a real keyboard.
+/// Candidate keyboard event devices in /dev/input/by-id/.
+///
+/// USB devices on interface != 0 only get an `-ifNN-event-kbd` symlink under
+/// the current udev rules (many wireless receivers and composite keyboards are
+/// like this), so interface numbers must not be filtered out here. Duplicates
+/// pointing at the same event node are deduplicated by canonical path in
+/// `KeyboardSet::rescan`.
+fn is_keyboard_event_name(name: &str) -> bool {
+    name.contains("kbd") && name.contains("event")
+}
+
 fn detect_keyboards() -> Vec<PathBuf> {
     let Ok(by_id) = std::fs::read_dir("/dev/input/by-id/") else {
         return Vec::new();
@@ -320,8 +328,8 @@ fn detect_keyboards() -> Vec<PathBuf> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            name.contains("kbd") && name.contains("event") && !name.contains("if0")
+            let name = p.file_name().unwrap_or_default();
+            is_keyboard_event_name(&name.to_string_lossy())
         })
         .collect();
     paths.sort();
@@ -337,4 +345,33 @@ fn dup_fd_nonblock(raw: std::os::fd::RawFd) -> Result<std::os::fd::OwnedFd, std:
     let flags = unsafe { libc::fcntl(new_fd, libc::F_GETFL) };
     unsafe { libc::fcntl(new_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(new_fd) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_keyboard_event_name;
+
+    // Composite USB devices on interface != 0 only expose the -ifNN- link.
+    #[test]
+    fn accepts_keyboard_on_non_zero_interface() {
+        assert!(is_keyboard_event_name(
+            "usb-Logitech_USB_Receiver-if01-event-kbd"
+        ));
+        assert!(is_keyboard_event_name(
+            "usb-Example_Device-if02-event-kbd"
+        ));
+    }
+
+    #[test]
+    fn accepts_plain_keyboard_and_rejects_mouse() {
+        assert!(is_keyboard_event_name(
+            "usb-Keychron_Keychron_K8-event-kbd"
+        ));
+        assert!(!is_keyboard_event_name(
+            "usb-Logitech_USB_Receiver-if01-event-mouse"
+        ));
+        assert!(!is_keyboard_event_name(
+            "usb-Logitech_USB_Receiver-if01-mouse"
+        ));
+    }
 }

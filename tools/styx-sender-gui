@@ -58,10 +58,22 @@ def keyboard_devices():
     if not by_id.exists():
         return []
     devices = []
+    seen_nodes = set()
     for path in sorted(by_id.iterdir(), key=lambda p: p.name):
         name = path.name
-        if "event" in name and "kbd" in name and "if0" not in name:
-            devices.append(str(path))
+        if "event" not in name or "kbd" not in name:
+            continue
+        # Several symlinks can point at the same event node (e.g. a wireless
+        # receiver exposes both -event-kbd and -if01-event-kbd). List each
+        # node once, preferring the first (usually the unqualified) name.
+        try:
+            node = os.path.realpath(path)
+        except OSError:
+            node = str(path)
+        if node in seen_nodes:
+            continue
+        seen_nodes.add(node)
+        devices.append(str(path))
     return devices
 
 

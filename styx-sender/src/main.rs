@@ -203,7 +203,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Outer loop: connect, run event loop, reconnect on failure.
     'outer: loop {
-        transport.connect().await?;
+        // `connect()` retries forever with backoff. Race it against the
+        // shutdown signals so stop/restart does not hang while the receiver
+        // is unreachable (asleep, off, wrong address).
+        tokio::select! {
+            result = transport.connect() => {
+                result?;
+            }
+            _ = sigterm.recv() => {
+                log::info!("SIGTERM received, shutting down");
+                clean_exit = true;
+                break 'outer;
+            }
+            _ = sigint.recv() => {
+                log::info!("SIGINT received, shutting down");
+                clean_exit = true;
+                break 'outer;
+            }
+        }
         // Brief settle time so the receiver's event loop can start
         // processing before we fire recv().
         time::sleep(Duration::from_millis(50)).await;
@@ -391,26 +408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     geoms.push(g);
                                 }
                             }
-                            if !geoms.is_empty() {
-                                // Compute the combined Y span across all configured monitors
-                                // and map from_bottom to a global Y, then find the monitor
-                                // whose Y range contains that point (clamping to the nearest
-                                // if the target falls in a gap).
-                                let combined_bottom = geoms.iter().map(|g| g.y + g.height).max().unwrap();
-                                let target_y = combined_bottom - from_bottom.round() as i32;
-                                let target = geoms.iter()
-                                    .find(|g| target_y >= g.y && target_y < g.y + g.height)
-                                    .or_else(|| geoms.iter().min_by_key(|g| {
-                                        let mid = g.y + g.height / 2;
-                                        (mid - target_y).abs()
-                                    }))
-                                    .unwrap();
-                                let y = target_y.clamp(target.y, target.y + target.height - 1);
-                                let x = match edge {
-                                    capture::Edge::Left => target.x + 2,
-                                    capture::Edge::Right => target.x + target.width - 2,
-                                    capture::Edge::Top | capture::Edge::Bottom => target.x + target.width / 2,
-                                };
+                            if let Some((x, y)) = compute_return_warp(&geoms, edge, from_bottom) {
                                 let _ = hyprland::warp_cursor(x, y).await;
                             }
 
@@ -548,13 +546,168 @@ fn strip_html_tags(html: &str) -> String {
             _ => {}
         }
     }
+    // Decode `&amp;` last so `&amp;lt;` becomes the literal text `&lt;`
+    // instead of being double-decoded to `<`.
     let decoded = out
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Compute the Linux cursor position to warp to when the receiver sends
+/// `ReturnToSender`.
+///
+/// `from_bottom` is measured along the axis perpendicular to `edge` (Y for
+/// left/right, X for top/bottom), from the far end of the combined span.
+/// The returned coordinate sits just inside the configured edge of whichever
+/// monitor owns that position (or the nearest monitor if it falls in a gap).
+fn compute_return_warp(
+    geoms: &[hyprland::MonitorGeometry],
+    edge: capture::Edge,
+    from_bottom: f64,
+) -> Option<(i32, i32)> {
+    if geoms.is_empty() {
+        return None;
+    }
+    let from_bottom = from_bottom.round() as i32;
+
+    match edge {
+        capture::Edge::Left | capture::Edge::Right => {
+            let combined_bottom = geoms.iter().map(|g| g.y + g.height).max()?;
+            let target_y = combined_bottom - from_bottom;
+            let target = geoms
+                .iter()
+                .find(|g| target_y >= g.y && target_y < g.y + g.height)
+                .or_else(|| {
+                    geoms.iter().min_by_key(|g| {
+                        let mid = g.y + g.height / 2;
+                        (mid - target_y).abs()
+                    })
+                })?;
+            let y = target_y.clamp(target.y, target.y + target.height - 1);
+            let x = match edge {
+                capture::Edge::Left => target.x + 2,
+                capture::Edge::Right => target.x + target.width - 2,
+                _ => unreachable!(),
+            };
+            Some((x, y))
+        }
+        capture::Edge::Top | capture::Edge::Bottom => {
+            let combined_right = geoms.iter().map(|g| g.x + g.width).max()?;
+            let target_x = combined_right - from_bottom;
+            let target = geoms
+                .iter()
+                .find(|g| target_x >= g.x && target_x < g.x + g.width)
+                .or_else(|| {
+                    geoms.iter().min_by_key(|g| {
+                        let mid = g.x + g.width / 2;
+                        (mid - target_x).abs()
+                    })
+                })?;
+            let x = target_x.clamp(target.x, target.x + target.width - 1);
+            let y = match edge {
+                capture::Edge::Top => target.y + 2,
+                capture::Edge::Bottom => target.y + target.height - 2,
+                _ => unreachable!(),
+            };
+            Some((x, y))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(_name: &str, x: i32, y: i32, width: i32, height: i32) -> hyprland::MonitorGeometry {
+        hyprland::MonitorGeometry { x, y, width, height }
+    }
+
+    // Single 1920x1080 monitor with the crossover edge on the bottom: a return
+    // at the Mac's far right (from_bottom = 0) must land on the Linux monitor's
+    // bottom edge, and crossing at the far left must also land on the bottom
+    // edge (not jump to the top of the monitor).
+    #[test]
+    fn bottom_edge_warps_to_bottom_edge() {
+        let geoms = [mon("DP-1", 0, 0, 1920, 1080)];
+        assert_eq!(
+            compute_return_warp(&geoms, capture::Edge::Bottom, 0.0),
+            Some((1919, 1078))
+        );
+        assert_eq!(
+            compute_return_warp(&geoms, capture::Edge::Bottom, 1000.0),
+            Some((920, 1078))
+        );
+        assert_eq!(
+            compute_return_warp(&geoms, capture::Edge::Bottom, 5000.0),
+            Some((0, 1078))
+        );
+    }
+
+    #[test]
+    fn top_edge_warps_to_top_edge() {
+        let geoms = [mon("DP-1", 0, 0, 1920, 1080)];
+        assert_eq!(
+            compute_return_warp(&geoms, capture::Edge::Top, 0.0),
+            Some((1919, 2))
+        );
+        assert_eq!(
+            compute_return_warp(&geoms, capture::Edge::Top, 1920.0),
+            Some((0, 2))
+        );
+    }
+
+    #[test]
+    fn top_bottom_span_uses_x_ranges_across_monitors() {
+        // Two side-by-side monitors: left 1920 wide, right 2560 wide.
+        let geoms = [
+            mon("DP-1", 0, 0, 1920, 1080),
+            mon("DP-2", 1920, 0, 2560, 1440),
+        ];
+        // Distance from the combined right edge (4480).
+        assert_eq!(
+            compute_return_warp(&geoms, capture::Edge::Bottom, 100.0),
+            Some((4380, 1438))
+        );
+        // Falls onto the left monitor.
+        assert_eq!(
+            compute_return_warp(&geoms, capture::Edge::Top, 3000.0),
+            Some((1480, 2))
+        );
+    }
+
+    #[test]
+    fn left_right_edges_still_use_y_ranges() {
+        let geoms = [
+            mon("DP-1", 0, 0, 1920, 1080),
+            mon("DP-2", 100, 1080, 2560, 1440),
+        ];
+        // Right edge: from_bottom measured up from combined bottom (2520).
+        assert_eq!(
+            compute_return_warp(&geoms, capture::Edge::Right, 100.0),
+            Some((2658, 2420))
+        );
+        assert_eq!(
+            compute_return_warp(&geoms, capture::Edge::Left, 2000.0),
+            Some((2, 520))
+        );
+    }
+
+    #[test]
+    fn empty_geometry_returns_none() {
+        assert_eq!(compute_return_warp(&[], capture::Edge::Right, 0.0), None);
+    }
+
+    #[test]
+    fn strip_html_tags_single_decodes_entities() {
+        assert_eq!(strip_html_tags("<b>a &amp; b</b>"), "a & b");
+        assert_eq!(strip_html_tags("&amp;lt;"), "&lt;");
+        assert_eq!(strip_html_tags("x &lt; y &gt; z"), "x < y > z");
+        assert_eq!(strip_html_tags("a&nbsp;&nbsp;b"), "a b");
+    }
 }
