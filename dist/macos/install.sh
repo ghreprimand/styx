@@ -66,7 +66,7 @@ if security find-certificate -c "$SIGN_IDENTITY" >/dev/null 2>&1; then
 else
     echo "Warning: '$SIGN_IDENTITY' certificate not found, using ad-hoc signature."
     echo "TCC may not grant Accessibility permission reliably with ad-hoc signing."
-    echo "See README for instructions on creating the certificate."
+    echo "See docs/installation.md for instructions on creating the certificate."
     codesign -f -s - "$APP_DIR"
 fi
 

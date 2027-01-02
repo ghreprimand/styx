@@ -59,13 +59,13 @@ The maximum frame payload is `32 MiB` (`MAX_FRAME_PAYLOAD` in `styx-proto/src/wi
 - `from_bottom`: the pixel distance from the bottom of the source monitor at the moment of crossing.
 - `source_height`: the total pixel height of the source monitor.
 
-The receiving side uses these to map the cursor's vertical position proportionally onto its own displays. See the README "Cursor Position Mapping" section for the full description.
+The receiving side uses these to map the cursor's vertical position proportionally onto its own displays. See [Cursor Position Mapping](how-it-works.md#cursor-position-mapping) for the full description.
 
 `CaptureEnd` is sent by the sender after it releases the grab (after receiving `ReturnToSender` and completing its key-release sweep). Receiver uses it as a synchronisation barrier; the receiver's post-crossover loop discards buffered mouse motion until either `CaptureEnd` arrives (clean end) or a new `CaptureBegin` arrives (immediate re-cross).
 
 ### Heartbeats
 
-Sender periodically sends `Heartbeat`; receiver responds with `HeartbeatAck`. The sender's interval adapts: 1 s during active capture, 5 s while idle. Three missed acks trigger a reconnect.
+Sender periodically sends `Heartbeat`; receiver responds with `HeartbeatAck`. The sender's interval adapts: 1 s during active capture, 5 s while idle. Three missed acks trigger a reconnect. Each heartbeat gets a full interval to be answered, so a dead connection is detected within about 4 s during active capture and 20 s while idle.
 
 ### Clipboard
 

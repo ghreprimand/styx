@@ -8,6 +8,10 @@ purpose-built software KVM for Hyprland and macOS.
 > and this file is preserved as historical record. For current behaviour see
 > `README.md`, `docs/clipboard-sync.md`, `docs/security.md`, `docs/protocol.md`,
 > and `CHANGELOG.md`.
+>
+> **Update (2027-01-01):** Hyprland added InputCapture support in 0.56.0 and
+> xdg-desktop-portal-hyprland 1.4.0 (July 2026), so the gap described below no
+> longer exists.
 
 ## Goal
 
