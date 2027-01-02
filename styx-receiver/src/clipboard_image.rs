@@ -67,10 +67,24 @@ pub fn read_clipboard_image() -> Option<(String, Vec<u8>)> {
             // TIFF; transcode to PNG so the linux side always gets
             // the same format on the wire.
             let tiff_uti: &NSString = unsafe { NSPasteboardTypeTIFF };
-            let tiff_data = pb.dataForType(tiff_uti)?;
-            tiff_to_png(&tiff_data.to_vec())?
+            let Some(tiff_data) = pb.dataForType(tiff_uti) else {
+                // No image at all. Clear the remembered image hash so a
+                // later copy of the same image (after some text was copied
+                // in between) is seen as new content instead of being
+                // skipped as "unchanged".
+                LAST_PNG_HASH.store(0, Ordering::Relaxed);
+                return None;
+            };
+            match tiff_to_png(&tiff_data.to_vec()) {
+                Some(png) => png,
+                None => {
+                    LAST_PNG_HASH.store(0, Ordering::Relaxed);
+                    return None;
+                }
+            }
         };
         if bytes.is_empty() {
+            LAST_PNG_HASH.store(0, Ordering::Relaxed);
             return None;
         }
         if bytes.len() > MAX_IMAGE_LEN {
@@ -142,9 +156,15 @@ pub fn read_clipboard_html() -> Option<(String, String)> {
         let html_uti: &NSString = unsafe { NSPasteboardTypeHTML };
         let string_uti: &NSString = unsafe { NSPasteboardTypeString };
 
-        let html_data = pb.dataForType(html_uti)?;
+        let Some(html_data) = pb.dataForType(html_uti) else {
+            // No HTML on the pasteboard: forget the last HTML hash so the
+            // same rich content copied again later is not suppressed.
+            LAST_HTML_HASH.store(0, Ordering::Relaxed);
+            return None;
+        };
         let html_bytes = html_data.to_vec();
         if html_bytes.is_empty() {
+            LAST_HTML_HASH.store(0, Ordering::Relaxed);
             return None;
         }
         let html = String::from_utf8_lossy(&html_bytes).into_owned();

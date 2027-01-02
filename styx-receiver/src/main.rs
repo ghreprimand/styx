@@ -4,7 +4,9 @@ mod edge;
 mod inject;
 mod transport;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
@@ -303,16 +305,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut last_clip_hash: u64 = 0;
+    // Hashes of clipboard representations that a local write (from the
+    // sender) put on the pasteboard and that the poller may read back as
+    // if they were fresh local copies. Consumed once so a later genuine
+    // copy of the same content is still forwarded.
+    let mut self_written_hashes: HashSet<u64> = HashSet::new();
 
     // Proactive clipboard sync: a background task polls
-    // NSPasteboard.changeCount at 10 Hz and forwards any new clipboard
-    // content over this channel. The main loop deduplicates against
-    // last_clip_hash and performs the transport.send so it remains the
-    // sole owner of both. Channel capacity 1: newer clipboard content
-    // supersedes any older item still in the queue; try_send drops on
-    // full, and the next tick re-reads if something was lost.
-    let (clip_tx, mut clip_rx) = tokio::sync::mpsc::channel::<Event>(1);
-    tokio::spawn(proactive_clipboard_poll(clip_tx));
+    // NSPasteboard.changeCount at 10 Hz and publishes the latest clipboard
+    // content into a single-slot mailbox. Publishing replaces any event the
+    // main loop has not consumed yet, so a newer copy supersedes an older
+    // undelivered one instead of being dropped. The main loop deduplicates
+    // against last_clip_hash / self_written_hashes and remains the sole
+    // owner of transport.send.
+    let (clip_wake_tx, mut clip_wake_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let clip_mailbox = ClipboardMailbox::new(clip_wake_tx);
+    tokio::spawn(proactive_clipboard_poll(clip_mailbox.clone()));
 
     log::info!("styx-receiver running (return_edge={:?})", return_edge);
 
@@ -343,6 +351,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Also accept new connections -- if the sender reconnects, drop the
         // stale socket and switch to the new one immediately.
         loop {
+            // Deliver clipboard content captured while no sender was
+            // connected, or while the loop was busy with the previous event.
+            if let Some(event) = clip_mailbox.take() {
+                forward_clipboard_event(
+                    &mut transport,
+                    &mut last_clip_hash,
+                    &mut self_written_hashes,
+                    event,
+                ).await;
+                continue;
+            }
             let event = tokio::select! {
                 r = time::timeout(RECV_TIMEOUT, transport.recv()) => match r {
                     Ok(Ok(event)) => event,
@@ -359,34 +378,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                 },
-                Some(event) = clip_rx.recv() => {
-                    let h = match &event {
-                        Event::ClipboardImage { format, data } => Some(clipboard::hash_image(format, data)),
-                        Event::ClipboardData { text } => Some(clipboard::hash_text(text)),
-                        Event::ClipboardHtml { html, plain } => Some(clipboard::hash_html(html, plain)),
-                        _ => None,
-                    };
-                    if let Some(h) = h {
-                        if h != last_clip_hash {
-                            last_clip_hash = h;
-                            match &event {
-                                Event::ClipboardImage { format, data } => log::info!(
-                                    "proactive clipboard image to sender ({}, {} bytes)",
-                                    format, data.len(),
-                                ),
-                                Event::ClipboardHtml { html, plain } => log::info!(
-                                    "proactive clipboard html to sender ({} html bytes, {} plain bytes)",
-                                    html.len(), plain.len(),
-                                ),
-                                Event::ClipboardData { text } => log::debug!(
-                                    "proactive clipboard text to sender ({} bytes)",
-                                    text.len(),
-                                ),
-                                _ => {}
-                            }
-                            let _ = transport.send(&event).await;
-                        }
-                    }
+                Some(()) = clip_wake_rx.recv() => {
+                    // A new clipboard event is waiting in the mailbox; the
+                    // top of the loop takes the latest one.
                     continue;
                 },
                 maybe = accept_rx.recv() => match maybe {
@@ -419,7 +413,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
             };
-            let returned = handle_event(&mut injector, &mut transport, &mut last_clip_hash, event).await;
+            let returned = handle_event(
+                &mut injector,
+                &mut transport,
+                &mut last_clip_hash,
+                &mut self_written_hashes,
+                event,
+            ).await;
             if returned {
                 // Cursor returned to sender. Drain events until we get
                 // CaptureEnd to avoid sending duplicate ReturnToSender
@@ -458,6 +458,7 @@ async fn handle_event(
     injector: &mut Injector,
     transport: &mut ReceiverTransport,
     last_clip_hash: &mut u64,
+    self_written_hashes: &mut HashSet<u64>,
     event: Event,
 ) -> bool {
     match event {
@@ -500,6 +501,7 @@ async fn handle_event(
         }
         Event::ClipboardData { text } => {
             log::debug!("received clipboard text from sender ({} bytes)", text.len());
+            self_written_hashes.clear();
             *last_clip_hash = clipboard::hash_text(&text);
             clipboard::write_clipboard(&text).await;
         }
@@ -509,6 +511,7 @@ async fn handle_event(
                 format,
                 data.len(),
             );
+            self_written_hashes.clear();
             *last_clip_hash = clipboard::hash_image(&format, &data);
             let fmt = format.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -522,7 +525,16 @@ async fn handle_event(
                 html.len(),
                 plain.len(),
             );
+            self_written_hashes.clear();
             *last_clip_hash = clipboard::hash_html(&html, &plain);
+            // Writing HTML also sets the plain-text fallback on NSPasteboard.
+            // If the pasteboard poller reads that fallback back before the
+            // next genuine copy, it must not be mistaken for a local copy and
+            // echoed back to the sender (which would overwrite the rich
+            // clipboard on the Linux side with plain text).
+            if !plain.is_empty() {
+                self_written_hashes.insert(clipboard::hash_text(&plain));
+            }
             let h = html.clone();
             let p = plain.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -535,17 +547,124 @@ async fn handle_event(
     false
 }
 
+/// Hash used to deduplicate a clipboard event against what this side last
+/// sent, received, or wrote locally. Kind-prefixed so text/image/html never
+/// collide.
+fn clip_event_hash(event: &Event) -> Option<u64> {
+    match event {
+        Event::ClipboardImage { format, data } => Some(clipboard::hash_image(format, data)),
+        Event::ClipboardData { text } => Some(clipboard::hash_text(text)),
+        Event::ClipboardHtml { html, plain } => Some(clipboard::hash_html(html, plain)),
+        _ => None,
+    }
+}
+
+/// Decide whether a clipboard event produced by the local pasteboard poller
+/// should be forwarded to the sender, updating dedupe state in place.
+///
+/// Three cases are suppressed:
+/// - the content duplicates what we last sent or received (`last_clip_hash`);
+/// - the content is a representation we just wrote locally from an inbound
+///   clipboard event (currently the plain-text fallback of `ClipboardHtml`);
+/// - not a clipboard event at all.
+///
+/// A self-written hash is consumed on match, so if the user genuinely copies
+/// the same content again later it is forwarded.
+fn accept_polled_clipboard(
+    event: &Event,
+    last_clip_hash: &mut u64,
+    self_written_hashes: &mut HashSet<u64>,
+) -> bool {
+    let Some(h) = clip_event_hash(event) else {
+        return false;
+    };
+    if h == *last_clip_hash {
+        self_written_hashes.remove(&h);
+        return false;
+    }
+    if self_written_hashes.remove(&h) {
+        log::debug!("suppressing clipboard echo of a local write");
+        return false;
+    }
+    // This is genuinely new local clipboard content. Any other pending
+    // self-written hashes from an older inbound write are stale now.
+    self_written_hashes.clear();
+    *last_clip_hash = h;
+    true
+}
+
+async fn forward_clipboard_event(
+    transport: &mut ReceiverTransport,
+    last_clip_hash: &mut u64,
+    self_written_hashes: &mut HashSet<u64>,
+    event: Event,
+) {
+    if !accept_polled_clipboard(&event, last_clip_hash, self_written_hashes) {
+        return;
+    }
+    match &event {
+        Event::ClipboardImage { format, data } => log::info!(
+            "proactive clipboard image to sender ({}, {} bytes)",
+            format,
+            data.len(),
+        ),
+        Event::ClipboardHtml { html, plain } => log::info!(
+            "proactive clipboard html to sender ({} html bytes, {} plain bytes)",
+            html.len(),
+            plain.len(),
+        ),
+        Event::ClipboardData { text } => log::debug!(
+            "proactive clipboard text to sender ({} bytes)",
+            text.len(),
+        ),
+        _ => {}
+    }
+    let _ = transport.send(&event).await;
+}
+
+/// Single-slot latest-value mailbox between the pasteboard poller and the
+/// main loop. Publishing replaces whatever was undelivered; the wake channel
+/// carries a single coalesced wakeup (capacity 1).
+#[derive(Clone)]
+struct ClipboardMailbox {
+    latest: Arc<Mutex<Option<Event>>>,
+    wake: tokio::sync::mpsc::Sender<()>,
+}
+
+impl ClipboardMailbox {
+    fn new(wake: tokio::sync::mpsc::Sender<()>) -> Self {
+        ClipboardMailbox {
+            latest: Arc::new(Mutex::new(None)),
+            wake,
+        }
+    }
+
+    /// Store `event` as the latest clipboard content and wake the main loop.
+    /// Returns false if the main loop has gone away.
+    fn publish(&self, event: Event) -> bool {
+        *self.latest.lock().unwrap() = Some(event);
+        match self.wake.try_send(()) {
+            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(())) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => false,
+        }
+    }
+
+    fn take(&self) -> Option<Event> {
+        self.latest.lock().unwrap().take()
+    }
+}
+
 /// Polls `NSPasteboard.changeCount` at 10 Hz. On every bump, reads the
-/// clipboard (PNG image first, text via pbpaste as fallback) and
-/// forwards an `Event` on the channel so the main loop can dedup and
+/// clipboard (image first, then HTML, then text via pbpaste) and publishes
+/// an `Event` into the single-slot mailbox so the main loop can dedup and
 /// transmit. Runs for the lifetime of the process; survives sender
-/// disconnects because the channel is bounded capacity 1 with
-/// try_send, so stale pending events are replaced by the latest.
+/// disconnects because publishing replaces any undelivered older event in
+/// the mailbox (newer content supersedes it).
 ///
 /// Starts by reading the current changeCount and treating it as the
 /// baseline so existing pasteboard contents at startup are NOT
 /// re-synced; that avoids spamming the sender on every reconnect.
-async fn proactive_clipboard_poll(tx: tokio::sync::mpsc::Sender<Event>) {
+async fn proactive_clipboard_poll(mailbox: ClipboardMailbox) {
     let mut last_change: isize = tokio::task::spawn_blocking(clipboard_image::pasteboard_change_count)
         .await
         .unwrap_or(0);
@@ -595,12 +714,85 @@ async fn proactive_clipboard_poll(tx: tokio::sync::mpsc::Sender<Event>) {
             }
         };
 
-        // try_send: if the main loop has not drained the previous event
-        // yet, drop this tick -- a later tick will catch up with
-        // whatever is on the pasteboard then.
-        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = tx.try_send(event) {
+        // Publish as the latest value: if the main loop has not consumed
+        // the previous event yet, this newer one replaces it rather than
+        // being dropped (and the older one is not delivered stale later).
+        if !mailbox.publish(event) {
             // Main loop ended; nothing to do.
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn html_plain_fallback_echo_is_suppressed_once() {
+        let html = "<b>hello</b>";
+        let plain = "hello";
+        let mut last_hash = clipboard::hash_html(html, plain);
+        let mut self_written = HashSet::new();
+        self_written.insert(clipboard::hash_text(plain));
+
+        let echo = Event::ClipboardData { text: plain.to_string() };
+        assert!(!accept_polled_clipboard(&echo, &mut last_hash, &mut self_written));
+        assert!(self_written.is_empty(), "self-written hash is consumed on match");
+
+        // A later genuine copy of the same plain text must be forwarded.
+        assert!(accept_polled_clipboard(&echo, &mut last_hash, &mut self_written));
+        assert_eq!(last_hash, clipboard::hash_text(plain));
+
+        // ...and a duplicate of what we just forwarded is suppressed again.
+        assert!(!accept_polled_clipboard(&echo, &mut last_hash, &mut self_written));
+    }
+
+    #[test]
+    fn inbound_text_and_image_echoes_are_suppressed_by_last_hash() {
+        let mut last_hash = clipboard::hash_text("typed on linux");
+        let mut self_written = HashSet::new();
+
+        let text = Event::ClipboardData { text: "typed on linux".into() };
+        assert!(!accept_polled_clipboard(&text, &mut last_hash, &mut self_written));
+
+        let image = Event::ClipboardImage {
+            format: "image/png".into(),
+            data: vec![1, 2, 3],
+        };
+        last_hash = clipboard::hash_image("image/png", &[1, 2, 3]);
+        assert!(!accept_polled_clipboard(&image, &mut last_hash, &mut self_written));
+    }
+
+    #[test]
+    fn html_echo_matching_last_hash_is_suppressed() {
+        let html = "<i>x</i>";
+        let plain = "x";
+        let mut last_hash = clipboard::hash_html(html, plain);
+        let mut self_written = HashSet::new();
+        let event = Event::ClipboardHtml { html: html.into(), plain: plain.into() };
+        assert!(!accept_polled_clipboard(&event, &mut last_hash, &mut self_written));
+    }
+
+    #[test]
+    fn new_local_copy_is_forwarded_and_updates_hash() {
+        let mut last_hash = clipboard::hash_html("<b>old</b>", "old");
+        let mut self_written = HashSet::new();
+        let event = Event::ClipboardData { text: "fresh local copy".into() };
+        assert!(accept_polled_clipboard(&event, &mut last_hash, &mut self_written));
+        assert_eq!(last_hash, clipboard::hash_text("fresh local copy"));
+    }
+
+    #[test]
+    fn mailbox_keeps_latest_event() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<()>(1);
+        let mailbox = ClipboardMailbox::new(tx);
+        assert!(mailbox.publish(Event::ClipboardData { text: "first".into() }));
+        assert!(mailbox.publish(Event::ClipboardData { text: "second".into() }));
+        match mailbox.take() {
+            Some(Event::ClipboardData { text }) => assert_eq!(text, "second"),
+            other => panic!("expected latest text event, got {other:?}"),
+        }
+        assert!(mailbox.take().is_none());
     }
 }

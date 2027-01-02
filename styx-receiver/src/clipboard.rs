@@ -7,7 +7,10 @@ use tokio::process::Command;
 use tokio::time;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_TEXT_LEN: usize = 65530; // 65535 frame - 1 type byte - 4 byte text length header
+/// Cap clipboard text at 1 MiB, matching the sender and docs. Frames have
+/// used a u32 length prefix and a 32 MiB payload cap since 0.4.0; the old
+/// 65530-byte limit was left over from 0.3.x's u16 frames.
+const MAX_TEXT_LEN: usize = 1024 * 1024;
 
 pub fn hash_text(text: &str) -> u64 {
     let mut h = DefaultHasher::new();
@@ -48,7 +51,14 @@ pub async fn read_clipboard() -> Option<String> {
     match result {
         Ok(Ok(output)) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout).into_owned();
-            if text.is_empty() || text.len() > MAX_TEXT_LEN {
+            if text.is_empty() {
+                None
+            } else if text.len() > MAX_TEXT_LEN {
+                log::warn!(
+                    "clipboard text too large to sync: {} bytes (cap {} bytes)",
+                    text.len(),
+                    MAX_TEXT_LEN,
+                );
                 None
             } else {
                 Some(text)
