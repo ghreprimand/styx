@@ -9,6 +9,11 @@ use tokio::time;
 const TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_TEXT_LEN: usize = 65530; // 65535 frame - 1 type byte - 4 byte text length header
 
+/// Locale for `pbcopy` and `pbpaste`. launchd starts the receiver without
+/// one, and both tools then convert text as Mac Roman instead of UTF-8,
+/// which corrupts every non-ASCII character in either direction.
+const PASTEBOARD_LOCALE: &str = "en_US.UTF-8";
+
 pub fn hash_text(text: &str) -> u64 {
     let mut h = DefaultHasher::new();
     0u8.hash(&mut h); // kind byte so image and text hashes never collide
@@ -39,6 +44,7 @@ pub async fn read_clipboard() -> Option<String> {
     let result = time::timeout(
         TIMEOUT,
         Command::new("pbpaste")
+            .env("LC_ALL", PASTEBOARD_LOCALE)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .output(),
@@ -60,6 +66,7 @@ pub async fn read_clipboard() -> Option<String> {
 
 pub async fn write_clipboard(text: &str) {
     let child = Command::new("pbcopy")
+        .env("LC_ALL", PASTEBOARD_LOCALE)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
